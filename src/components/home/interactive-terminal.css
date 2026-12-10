@@ -49,3 +49,8 @@
 @media (prefers-reduced-motion: reduce) {
   .interactive-terminal *, .interactive-terminal *::before, .interactive-terminal *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* Easter-egg file dumps (cat /etc/passwd, cat secrets.env). Each child <div>
+   is one line; long lines wrap rather than scroll the terminal sideways. */
+.interactive-terminal__file { margin-top: 2px; overflow-wrap: anywhere; }
+.interactive-terminal__file-c { color: #7fa87f; }

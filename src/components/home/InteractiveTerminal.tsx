@@ -1,11 +1,11 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { ArrowRight, CornerDownLeft, Wine } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { weddingDrinks } from '@/data/houseMenuData';
 import './interactive-terminal.css';
 
-type Command = 'help' | 'whoami' | 'alias' | 'id' | 'manifesto' | 'projects' | 'writing' | 'timeline' | 'about' | 'pour' | 'tarot' | 'unknown';
-interface TerminalEntry { id: number; input: string; command: Command }
+type Command = 'help' | 'whoami' | 'alias' | 'id' | 'manifesto' | 'projects' | 'writing' | 'timeline' | 'about' | 'pour' | 'tarot' | 'egg' | 'unknown';
+interface TerminalEntry { id: number; input: string; command: Command; egg?: string }
 
 const INITIAL_ENTRIES: TerminalEntry[] = [
   { id: 1, input: 'whoami', command: 'whoami' },
@@ -39,6 +39,70 @@ const ROUTE_RESPONSES = {
   about: { path: '/about', copy: 'The slightly longer version of whoami.', label: 'About me' },
   tarot: { path: '/tarot', copy: 'Greek mythology, cocktails, and a full deck to play with.', label: 'Explore the tarot deck' },
 };
+
+// Hidden easter eggs — not listed in help. Matched by matchEgg() before the
+// regular command table, so they shadow nothing a visitor is told about. The
+// prompt line already echoes (and React-escapes) whatever was typed, so these
+// are just the punchlines.
+const EGGS: Record<string, ReactNode> = {
+  sl: (
+    <>
+      <p>🚂 💨 &middot; &middot; &middot; 🚃 &middot; &middot; 🚃 &mdash; woo woo!</p>
+      <p>(you typed <span className="interactive-terminal__bright">sl</span>; you meant <span className="interactive-terminal__bright">ls</span>. the train is the penalty.)</p>
+    </>
+  ),
+  sudo: <>Sorry, user <span className="interactive-terminal__bright">yup.eng</span> is not allowed to execute that as root on this host. This attempt has been mailed to <span className="interactive-terminal__gold">0x1EA7BEEF</span>. (Try <span className="interactive-terminal__bright">sudo -l</span>.)</>,
+  sudol: (
+    <div className="interactive-terminal__file">
+      <div className="interactive-terminal__file-c">Matching Defaults entries for yup.eng on this host:</div>
+      <div className="interactive-terminal__file-c">&nbsp;&nbsp;&nbsp;&nbsp;env_reset, mail_badpass, lecture=once, mailto=soc@0x1ea7beef</div>
+      <div>&nbsp;</div>
+      <div>User yup.eng may run the following commands on this host:</div>
+      <div>&nbsp;&nbsp;&nbsp;&nbsp;(root) NOPASSWD: <span className="interactive-terminal__gold">make me a sandwich</span></div>
+      <div>&nbsp;&nbsp;&nbsp;&nbsp;(root) NOPASSWD: <span className="interactive-terminal__gold">pour</span></div>
+    </div>
+  ),
+  sandwich: <>Okay. <span className="interactive-terminal__bright">🥪</span></>,
+  'sandwich-plain': <>What? Make it yourself.</>,
+  sudopour: <>Escalating privileges to the top shelf&hellip; <span className="interactive-terminal__gold">🥃</span> <span className="interactive-terminal__gold">the bar is `pour`.</span></>,
+  xss: <>Rendered as text, never executed &mdash; output encoding works. <span className="interactive-terminal__bright">&#10003;</span></>,
+  passwd: (
+    <div className="interactive-terminal__file">
+      <div>root:x:0:0:root:/root:/bin/zsh</div>
+      <div>yup:x:1337:1000:does not su to root on principle:/home/yup:/bin/zsh</div>
+      <div>recruiter:x:1001:1001:please use the contact form:/dev/null:/usr/sbin/nologin</div>
+    </div>
+  ),
+  secrets: (
+    <div className="interactive-terminal__file">
+      <div className="interactive-terminal__file-c"># you really thought it would be in here?</div>
+      <div>API_KEY=not-committed-i-promise</div>
+      <div>DB_PASSWORD=hunter2</div>
+      <div>AWS_SECRET_ACCESS_KEY=&#9608;&#9608;&#9608;&#9608;&#9608;&#9608;&#9608;&#9608;  <span className="interactive-terminal__file-c"># rotated the moment you read this</span></div>
+      <div className="interactive-terminal__file-c"># TODO: move these to a vault, like I tell every client</div>
+    </div>
+  ),
+  flag: (
+    <>
+      <p><span className="interactive-terminal__gold">{'flag{the_real_flag_was_the_bugs_we_filed_along_the_way}'}</span></p>
+      <p>Nice. There are a few more hidden in here.</p>
+    </>
+  ),
+};
+
+function matchEgg(normalized: string): string | null {
+  if (normalized === 'sl') return 'sl';
+  if (normalized === 'sudo make me a sandwich') return 'sandwich';
+  if (normalized === 'make me a sandwich') return 'sandwich-plain';
+  if (normalized === 'sudo pour' || normalized === 'sudo bar' || normalized === 'sudo menu') return 'sudopour';
+  if (normalized === 'sudo -l' || normalized === 'sudo --list' || normalized === 'sudo -ll') return 'sudol';
+  if (normalized === 'sudo' || normalized.startsWith('sudo ')) return 'sudo';
+  if (normalized === 'cat /etc/passwd') return 'passwd';
+  if (normalized === 'cat secrets.env' || normalized === 'cat .env' || normalized === 'cat secrets') return 'secrets';
+  if (normalized === 'flag' || normalized === 'cat flag.txt' || normalized === 'cat flag' || normalized === 'getflag') return 'flag';
+  if (normalized.includes('<script')) return 'xss';
+  return null;
+}
 
 const MAX_ENTRIES = 12;
 const MAX_HISTORY = 32;
@@ -80,8 +144,11 @@ export default function InteractiveTerminal() {
       return;
     }
 
-    const command = Object.prototype.hasOwnProperty.call(COMMANDS, normalized) ? COMMANDS[normalized] : 'unknown';
-    const entry = { id: nextId.current++, input: entered, command };
+    const eggKey = matchEgg(normalized);
+    const command = eggKey
+      ? 'egg'
+      : (Object.prototype.hasOwnProperty.call(COMMANDS, normalized) ? COMMANDS[normalized] : 'unknown');
+    const entry: TerminalEntry = { id: nextId.current++, input: entered, command, egg: eggKey ?? undefined };
     setEntries((previous) => [...previous, entry].slice(-MAX_ENTRIES));
     if (command === 'pour') setAnnouncement('Wedding menu shown: five drinks, with a link to their ingredients and stories.');
     else if (command === 'help') setAnnouncement('Available commands shown. You can tap a command or type it below.');
@@ -116,7 +183,9 @@ export default function InteractiveTerminal() {
     requestAnimationFrame(() => inputElement.current?.setSelectionRange(recalled.length, recalled.length));
   }
 
-  function response(command: Command) {
+  function response(entry: TerminalEntry) {
+    if (entry.command === 'egg') return entry.egg ? EGGS[entry.egg] : null;
+    const command = entry.command;
     if (command in ROUTE_RESPONSES) {
       const route = ROUTE_RESPONSES[command as keyof typeof ROUTE_RESPONSES];
       return <><p>{route.copy}</p><Link className="interactive-terminal__link" to={route.path}>{route.label}<ArrowRight size={13} aria-hidden="true" /></Link></>;
@@ -152,7 +221,7 @@ export default function InteractiveTerminal() {
       <div ref={outputElement} className="interactive-terminal__output" role="region" aria-label="Terminal output" tabIndex={0}>
         {entries.map((entry, index) => <div key={entry.id} ref={index === entries.length - 1 ? latestEntry : undefined} className="interactive-terminal__entry">
           <div className="interactive-terminal__command"><span aria-hidden="true">$</span> <span>{entry.input}</span></div>
-          <div className="interactive-terminal__response">{response(entry.command)}</div>
+          <div className="interactive-terminal__response">{response(entry)}</div>
         </div>)}
         {entries.length === 0 && <p className="interactive-terminal__empty">A clean slate. Try <span>help</span> or <span>pour</span>.</p>}
       </div>
