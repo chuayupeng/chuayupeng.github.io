@@ -798,6 +798,15 @@ const DesktopTimeline: React.FC<DesktopTimelineProps> = ({
               </div>
             ))}
         </div>
+
+        {/* Right gutter — mirrors the year-axis column on the left so the
+            git graph is centred in the viewport instead of leaning right.
+            Decorative, no content, so it never affects card stacking. */}
+        <div
+          className="shrink-0"
+          style={{ width: YEAR_COL_WIDTH, height: totalHeight }}
+          aria-hidden
+        />
       </div>
   );
 };

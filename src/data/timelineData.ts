@@ -37,14 +37,14 @@ export const timelineData: TimelineItemType[] = [
   {
     id: 21,
     title: "Technology Consultant",
-    date: "2026 - PRESENT",
-    description: "Advised and built out tech stack for agency",
+    date: "2026 - 2026",
+    description: "Advised on and built out the technology stack for the agency.",
     category: "entrepreneurship",
     icon: "Usb",
     coy: "Phoenix Immersion",
     logo: "./coylogo/phoenix.png",
     startMonth: 2,
-    endMonth: 12,
+    endMonth: 6,
     intern: 0,
   },
   {
