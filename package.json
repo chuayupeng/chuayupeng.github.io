@@ -88,6 +88,7 @@
     "vite": "^6.4.2"
   },
   "overrides": {
-    "js-yaml": "^4.2.0"
+    "js-yaml": "^4.2.0",
+    "postcss-selector-parser": "^6.1.6"
   }
 }
