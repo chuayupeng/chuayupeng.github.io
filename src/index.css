@@ -175,13 +175,27 @@
   .prose a { @apply text-cyber-cyan underline-offset-4 hover:underline; }
   .prose blockquote { @apply border-l-2 border-cyber-cyan pl-4 italic my-4 text-foreground/70; }
   .prose code { @apply bg-secondary px-1.5 py-0.5 rounded text-sm font-mono text-cyber-cyan; }
+  .prose :not(pre) > code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    white-space: normal;
+  }
   .prose pre { @apply bg-secondary p-4 rounded-lg mb-4 overflow-x-auto border border-white/5; }
   .prose pre code { @apply bg-transparent p-0 text-inherit rounded-none; }
   .prose img { @apply max-w-full rounded-lg my-6 border border-white/5; }
   .prose hr { @apply my-8 border-t border-border; }
-  .prose table { @apply w-full border-collapse mb-6; }
+  .prose .table-scroll {
+    @apply w-full max-w-full overflow-x-auto mb-6 rounded-lg;
+    -webkit-overflow-scrolling: touch;
+  }
+  .prose .table-scroll table { @apply border-collapse mb-0; width: max-content; min-width: 100%; }
   .prose th { @apply bg-secondary text-left px-4 py-2 border border-border; }
-  .prose td { @apply px-4 py-2 border border-border; }
+  .prose td { @apply px-4 py-2 border border-border align-top; }
+  .prose td code, .prose th code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    white-space: normal;
+  }
 
   /* Skill Tree */
   .skill-tree-flow { @apply bg-card; }

@@ -15,6 +15,11 @@ const md = new MarkdownIt({
   typographer: true,
 });
 
+// Keep wide Markdown tables inside the article column. Tables remain readable
+// at full width and gain horizontal scrolling only when their content needs it.
+md.renderer.rules.table_open = () => '<div class="table-scroll"><table>\n';
+md.renderer.rules.table_close = () => '</table></div>\n';
+
 // Minimal frontmatter parser (replaces gray-matter, which pinned a vulnerable
 // js-yaml 3.x). Splits a leading `---` YAML block from the markdown body.
 const FRONTMATTER = /^﻿?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;

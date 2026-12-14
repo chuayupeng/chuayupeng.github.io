@@ -1,32 +1,32 @@
 ---
 title: "A Purchase Order, a Microsoft-Signed EXE, and a ValleyRAT Payload Factory on Polygon"
-excerpt: "A fake invoice, a Microsoft-signed sideload, and a ValleyRAT loader that hides its entire payload inside a Polygon smart contract — reversed down to the shellcode, then mapped to a ~150-build on-chain factory."
+excerpt: "A WhatsApp-delivered purchase-order lure, a Microsoft-signed sideload, and a ValleyRAT loader that retrieves its encrypted next stage from a Polygon smart contract."
 date: "2026-12-14"
 category: "cybersecurity"
 author: "yup.eng"
 image: "/blogBanner/brainBanner.png"
 ---
 
-> **Analyst note up front:** every binary in this post was handled statically and **never executed**. The only "live" interaction with attacker infrastructure was a single **read-only** `eth_call` to public Polygon RPC nodes — no transaction, no cost, no on-chain trace, invisible to the operator. I did not connect to the C2, resolve the domain, or submit anything to a public sandbox. More on that at the end.
+> **Analyst note up front:** every binary in this post was handled statically and **never executed**. The only live interaction was a set of **read-only** Polygon JSON-RPC queries used to reproduce the loader's contract read and map related contracts. These calls created no transaction and changed no chain state, although the RPC providers could log them. I did not connect to the C2, resolve the fallback domain, or submit the sample to a public sandbox. More on that at the end.
 
 ## TL;DR
 
-- A malspam **ISO** ("Purchase Order (PO)1214.pdf.iso") drops a **genuinely Microsoft-signed EXE** and a trojanized `VSPMsg.dll`. The signed host is abused as a **DLL side-loading shell**; the DLL runs the malicious code from `DllMain`.
-- The DLL is a minimalist **first-stage loader**: three single-byte XOR layers, API-resolution by hash (no `GetProcAddress` in the IAT), and a timing-based anti-analysis gate.
-- Its command channel is **EtherHiding**: a JSON-RPC `eth_call` over HTTPS to public Polygon RPC providers, reading a hard-coded smart contract. The contract doesn't return a URL — **it returns the entire next stage** (~189 KB of Salsa20 ciphertext) straight off-chain.
-- Decryption chain: **Salsa20/20 → position-independent shellcode stub → reflective PE32+ load → the ValleyRAT core**, which stores its C2 config as an **AES-128-CBC** blob that decodes to a **character-reversed UTF-16** `|key:value|` string. Recovered C2: **`47.84.22.92:443`** (Alibaba Cloud Singapore) + fallback **`https://shougong9.com/hm.txt`**, campaign tag **`默认`** ("default").
-- Pulling on the contract's deployer wallet revealed the real story: an **on-chain payload factory** — one bridge-funded wallet that has deployed **1,847 contracts in ~2 months**, including **156 byte-identical ValleyRAT getters (~150 live right now)**, each an individually-keyed build. This is **EtherHiding** — a known, Guardio-named technique — applied in an uncommon, native-PE, China-nexus flavor.
+- A WhatsApp-delivered **ISO** (`Purchase Order (PO)1214.pdf.iso`) contains a **genuinely Microsoft-signed EXE** and a trojanized `VSPMsg.dll`. The signed host is abused for **DLL side-loading**; the DLL starts its malicious logic from `DllMain`.
+- The DLL is a compact **first-stage loader** with three single-byte XOR layers, API resolution by hash, an environment-scoring anti-sandbox gate, ETW/AMSI patching, and section-mapping/APC injection.
+- Its staging channel uses **EtherHiding**: an HTTPS JSON-RPC `eth_call` reads a hard-coded Polygon smart contract. The result is not a URL — it is the entire encrypted next stage, returned from contract storage without an on-chain transaction.
+- Decryption chain: **Salsa20/20 → position-independent shellcode stub → reflective PE32+ load → a ValleyRAT online module**. Its AES-128-CBC config decodes to a character-reversed UTF-16 `|key:value|` string. Recovered C2: **`47.84.22.92:443`** with fallback **`https://shougong9.com/hm.txt`**.
+- Following the contract's deployer revealed an **on-chain payload factory**: one bridge-funded wallet deployed **1,847 contracts in about two months**, including **156 contracts in the same ValleyRAT-linked getter family** (150 still populated during analysis). This loader's Salsa20 key does not decrypt the sibling values, which is consistent with per-build keying and limits chain-only analysis.
 
 ---
 
-## How it starts: a purchase order that isn't
+## Initial access and DLL side-loading
 
-The sample arrives as `Purchase Order (PO)1214.pdf.iso`. The ISO is the point: double-clicking it mounts a drive on Windows, and files served from a mounted image **side-step Mark-of-the-Web**, so the usual "downloaded from the internet" guardrails never fire. Inside sit two files:
+The sample arrives as `Purchase Order (PO)1214.pdf.iso`. On Windows, double-clicking it mounts a drive and presents the lure as if it were removable media. Disk images have historically complicated Mark-of-the-Web propagation, but the exact behavior depends on the Windows version and how the image was acquired. The more dependable trick is simpler: with known extensions hidden, the document-like name conceals the final `.exe`. Inside are two files:
 
-| File | Role | SHA-256 |
-|---|---|---|
-| `Purchase Order (PO)1214.pdf.exe` | Legit Microsoft-signed side-loading host | `a150614db8802e3700db945c42f7e9c2fb03cfdcbea7854b0b072a2e35a11b77` |
-| `VSPMsg.dll` | Trojanized proxy loader (the actual malware) | `7cd51f690f29d402277d2d8ae4517738b52cd5809d8e625c16e7713db4fff8f8` |
+| File | Size | Role |
+|---|---:|---|
+| `Purchase Order (PO)1214.pdf.exe` | 365,640 B | Legitimate Microsoft-signed side-loading host |
+| `VSPMsg.dll` | 58,400 B | Trojanized proxy loader (the malware) |
 
 With "hide known extensions" on (the Windows default), `...pdf.exe` reads as a PDF. The user thinks they're opening an invoice; they're launching a signed Microsoft binary.
 
@@ -36,11 +36,11 @@ That signed binary is the trick. On startup it imports two symbols from `VSPMsg.
 VSPMsg.dll : SetErrorMessageModule, GetErrorMessageModule
 ```
 
-Because Windows resolves a DLL from the application's own directory first, the attacker's `VSPMsg.dll` — sitting right next to the EXE — wins. It exports exactly those two symbols as thin stubs, so the loader is satisfied and the host runs "normally." The malicious logic doesn't even wait to be called: it executes from **`DllMain` on `DLL_PROCESS_ATTACH`**. The DLL even keeps XOR-obfuscated machinery to forward the two real exports to the genuine `VSPMsg.dll`, so the host app keeps working and nothing looks broken.
+Because Windows resolves this bare DLL name from the application's directory, the attacker's `VSPMsg.dll` — sitting next to the EXE — wins. It exports the two required symbols and forwards them to the genuine System32 copy, which it loads explicitly with `LOAD_LIBRARY_SEARCH_SYSTEM32`. The malicious logic does not wait for either export: it begins from **`DllMain` on `DLL_PROCESS_ATTACH`**. The victim is then shown a decoy error claiming that the file is corrupt or incomplete.
 
-A word on the signatures, because it's easy to overclaim: the **host EXE is legitimately Microsoft-signed** (that's what buys the chain its initial trust). The **DLL carries the same `CN=Microsoft Corporation` Authenticode identity**, but its code section was tampered with, so that signature **cannot validate** against the modified file — a lifted cert, not a real one. (I didn't run `signtool` — no Windows host in the lab — so treat that last point as inferred from the patched `.text`.)
+A word on signatures, because this is easy to overstate: offline Authenticode verification returns **OK** for the host EXE. The DLL still contains a Microsoft PKCS#7 certificate table, but verification returns **`BAD_DIGEST | BAD_SIGNATURE`**. In other words, the certificate bytes survived the modification; they do not authenticate the malicious DLL.
 
-## The loader that imports almost nothing
+## Stage 1 loader internals
 
 `VSPMsg.dll` is a PE32+ DLL whose import table is conspicuously bare: some `KERNEL32` heap/loader/timing calls and two `USER32` functions (`GetDC`/`ReleaseDC`). **No `GetProcAddress`. No WinHTTP, no sockets, no `VirtualAlloc`/`CreateThread`.** Everything interesting is resolved at runtime, which is the whole design.
 
@@ -54,9 +54,25 @@ A word on the signatures, because it's easy to overclaim: the **host EXE is legi
 
 **API hashing.** A `GetProcAddress`-by-hash routine walks a module's export directory and returns the function whose name hashes to a constant, keeping WinHTTP, allocation, and thread-creation APIs off any naive IAT/string scan.
 
-**An anti-analysis gate.** Before any network activity, the DLL resolves timing APIs by hash and compares elapsed ticks against `0x493e0` (300,000) and `0x1b7740` (1,800,000). If the environment looks instrumented or stepped, `DllMain` simply returns and **aborts before touching C2**. Only if the coast is clear does it spin up a worker thread (via an ntdll `NtCreateThreadEx`-shaped primitive) that runs the resolver.
+**Environment scoring.** The gate is broader than a pair of timing checks. It assigns suspicion points and aborts before network activity when the score reaches two:
 
-## The blockchain is the dropper: EtherHiding on Polygon
+| Signal | Threshold | Score |
+|---|---:|---:|
+| System uptime | Under 5 minutes | +2 |
+| Running processes | Fewer than 30 | +2 |
+| Physical memory | Under 2 GiB | +1 |
+| Logical processors | One or fewer | +1 |
+| User idle time | Over 30 minutes | +1 |
+| System-drive size | Under 60 GiB | +1 |
+| Screen width | Under 800 pixels | +1 |
+
+**ETW and AMSI patching.** The loader makes the first three bytes of `EtwEventWriteFull` (or `EtwEventWrite` as a fallback) return success immediately: `33 c0 c3` (`xor eax,eax; ret`). It then loads `amsi.dll`, locates `AmsiScanBuffer`, searches its first 96 bytes for the instruction that compares the AMSI context magic, and zeros that immediate value. Both patches are applied with `NtProtectVirtualMemory`.
+
+**Mutex and injection.** A global mutex, `Global\\eNEtVf6Dvyth`, prevents duplicate execution. The worker tries `explorer.exe`, `RuntimeBroker.exe`, and `svchost.exe` as injection targets. It creates a section, maps a writable local view and an executable remote view, copies the decrypted stage into the shared section, and creates a suspended remote thread whose initial routine is `RtlExitUserThread`. The payload address is queued as an APC before the thread resumes. This is an early-bird APC pattern implemented with hashed native APIs such as `NtCreateSection`, `NtMapViewOfSection`, `NtCreateThreadEx`, `NtQueueApcThread`, and `NtResumeThread`.
+
+I did not find persistence in this first-stage DLL. Persistence described in related ValleyRAT reporting belongs to a later server-delivered installer, not to the ISO loader analyzed here.
+
+## Payload retrieval from Polygon
 
 Here's the interesting part. The decrypted (XOR `0x17`) network config reassembles into a JSON-RPC template and a fallback list of **legitimate public Polygon RPC providers**:
 
@@ -82,7 +98,7 @@ Content-Type: application/json
 {"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x735e439b0C4FF005D42a856897Ca7a87a8d5827F","data":"0x2cae8ae4"},"latest"],"id":1}
 ```
 
-This is **EtherHiding** — storing attacker-controlled data in a smart contract and reading it at runtime with a free, anonymous `eth_call`. It's attractive because the contract can't be taken down like a domain, the lookup blends into ordinary Web3 traffic, and the operator can repoint victims with one cheap transaction.
+This is **EtherHiding**: storing attacker-controlled data in a smart contract and reading it at runtime with `eth_call`. The read is simulated by an RPC node, costs the caller no gas, and creates no transaction. Contract data is harder to remove than a file on conventional hosting, but it is not magical infrastructure: defenders can block the contract or RPC request, providers can impose limits, and whether an operator can update the value depends on the contract's design.
 
 The twist in *this* sample: most EtherHiding stores a tiny string (a C2 domain). This getter returns a Solidity `bytes` value whose length word declares **193,745 bytes** — the **entire encrypted next stage lives on-chain**, not a pointer to it. One read gives you the whole implant:
 
@@ -93,28 +109,28 @@ result = 0x
   0111d33bfc97173b…             ← 193,745 bytes of ciphertext (entropy 7.999)
 ```
 
-There's a wrinkle, though. I sent the loader's exact `eth_call` to all three of its hard-coded providers, and every one rejected it:
+There is a practical failure in this build. At analysis time on 2026-12-14 (around Polygon block **99,035,046** / `0x5e727a6`), I replayed the loader's exact request against its three hard-coded providers. PublicNode and Tenderly returned:
 
 ```
 call returned result of length 193824 exceeding limit 100000
 ```
 
-`publicnode`, `tenderly`, and `onfinality` each **cap an `eth_call` response at 100,000 bytes**; the ABI-framed payload is ~193,824 bytes (the 193,745-byte `bytes` value plus the offset/length words and padding). It only came back from `polygon.drpc.org`, which has no cap.
+The ABI-framed result is 193,824 bytes: the 193,745-byte value plus its offset, length, and padding. OnFinality returned HTTP 429 during the same check. An uncapped DRPC node returned the complete value. The retrieved ciphertext has SHA-256 `3c5609a58007065c67726008f006c2da9d58e7460b497fe3287b908627f0d40a`.
 
-### Does this build even work?
+### Provider limits and build viability
 
-So, to be fair about it: **as configured and tested today (2026-12-14), this sample would fail to pull its payload.** The stage-1 loader knows *only* the Polygon contract — it has no HTTP fallback (the `shougong9.com` URL lives in stage-3, which never runs if stage-1 can't fetch stage-2). It makes a single no-argument `eth_call` for the whole blob, walks its three providers in order, and today all three return a JSON error with no `"result":"0x…"` to decode. The chain dies at the fetch.
+**As configured and tested on 2026-12-14, this sample would fail to retrieve its payload.** The stage-1 loader knows only the Polygon contract; the `shougong9.com` fallback belongs to the later ValleyRAT online module and is unavailable until that module runs. The loader requests the entire blob in one call and, during testing, none of its three providers returned a usable `result` value.
 
 That doesn't mean the *campaign* is broken, and I want to be honest about what I can't see from one sample:
 
-- The **payload is live and retrievable** from an uncapped node, so the contract works fine for any loader pointed at a provider without the cap.
-- We only know **this build's** three endpoints. The 156 getters are individually keyed; other victims' loaders plausibly carry different (uncapped) RPC lists.
-- The payload may have been **smaller when these endpoints were chosen**, or the providers may have **tightened their caps** afterward — 194 KB behind a 100 KB ceiling reads like drift, not design.
-- And at ~150 drops a day, shipping one victim-batch an over-sized payload its own endpoints can't return is exactly the kind of mistake a **factory** makes.
+- The **payload remains retrievable** from an uncapped node, so the contract itself still serves the bytes.
+- This result applies to **this loader and the provider behavior observed on the analysis date**. Provider limits and availability can change.
+- Other loaders may use different RPC lists. The sibling contracts alone do not reveal those loader-side settings.
+- The wallet averaged roughly **30 getter deployments per day** across the observed ValleyRAT-linked run; a broken build or stale provider list is plausible at that production rate.
 
-Net: this specific dropper looks **stale or broken as of analysis**, while the wider operation stays functional through uncapped RPC nodes. It's worth stating plainly — a 194 KB blob behind a 100 KB cap is the first thing a careful reader will notice, and it's a more interesting detail than a tidy "it just works."
+The defensible conclusion is narrower: this specific loader was **stale or broken at analysis time**, while its contract payload remained available through an uncapped RPC node.
 
-## Peeling the payload: Salsa20 → shellcode → reflective PE → ValleyRAT
+## Payload decryption and reflective loading
 
 The on-chain blob is **Salsa20/20**, and the deobfuscation is entirely in the DLL — no guessing required. The decryptor uses the `expand 32-byte k` sigma constants, 10 double-rounds, and a 64-bit block counter. Key and nonce are hard-coded:
 
@@ -131,7 +147,7 @@ I rebuilt Salsa20 in a few lines of Python and sanity-checked it against the spe
 
 (For the record: this corrected an early wrong assumption of mine — that the blob would decrypt straight to an `MZ`. The DLL only proves "a PE gets reflectively mapped," not "the plaintext *is* a PE at offset 0." The PE is carried *inside* the shellcode.)
 
-### The loader stub, in bytes
+### Reflective loader stub
 
 The stub is tiny — 1,745 bytes, `sha256 f1b56e55ce2c68af04c839d86a7c7fb8cc6553decab361535b2cf9e5fa0c7872` — and self-contained (no CRT, no imports of its own). Its first bytes are the jump over the helper routines, a standard x64 prologue, and the start of an export-directory parser:
 
@@ -164,7 +180,7 @@ The loader body then walks the PEB to find `kernel32.dll` by that same hash befo
 04b3  81 f9 20 17 d2 13  cmp   ecx, 0x13d21720       ; == kernel32.dll
 ```
 
-This is the evidence that the on-chain blob isn't inert data — it's an executable, position-independent reflective loader that carries the ValleyRAT PE at offset `0x6d1`.
+This is the evidence that the on-chain blob is not inert data: it is an executable, position-independent reflective loader carrying a ValleyRAT module at offset `0x6d1`.
 
 I'll be honest: reversing this stub by hand was the first time in a while I had to reach back for my OSED. EXP-301 drills exactly this material — PEB walks, API hashing, hand-rolled reflective loaders, relocation fix-ups — and I was running on a *vague* memory of it, re-deriving the `gs:[0x60]` → `Ldr` → `InLoadOrderModuleList` offsets from a half-remembered diagram rather than muscle memory. It came back quickly enough once that `imul …, 0xB1` showed up a second time: same hash routine, two call sites, so resolve it once and the rest of the loader falls open.
 
@@ -280,20 +296,27 @@ If you want to follow along at the byte level, here's the whole thing:
 
 From there the stub validates and maps the embedded image — `MZ` / `PE\0\0` / machine `0x8664` / optional-header magic `0x20B`, allocate `SizeOfImage`, copy sections, apply `DIR64`/`HIGHLOW` relocations, resolve imports, and call the entry as `DllMain(…, DLL_PROCESS_ATTACH, …)`. Nothing ever hits disk.
 
-The mapped image is the **ValleyRAT core**: a 192,000-byte native PE32+, compiled **2026-11-19**. It barely bothers to hide — its import table reads like a capability sheet:
+The mapped image is a 192,000-byte native PE32+ compiled on **2026-11-19**. A literal string, `上线模块.dll` ("online module.dll"), helps place it in ValleyRAT's architecture: this is the **online/bootstrap module**, not the final command-rich login module.
 
-| Import group | Capability |
-|---|---|
-| `WS2_32` (`WSASocket`, `connect`, `send`/`recv`, `WSACreateEvent`) | raw-socket C2 channel |
-| `WINHTTP` (`WinHttpOpen`/`Connect`/`OpenRequest`/`SendRequest`/`ReadData`) | HTTP(S) C2 channel |
-| `bcrypt` + `Secur32` (`BCryptEncrypt`/`Decrypt`, `GenerateSymmetricKey`, `HashData`, `GenRandom`) | encrypted comms / config (CNG) |
-| `VirtualAllocEx`, `OpenProcess`, `CreateProcessA`, `Get`/`SetThreadContext`, `ResumeThread` | process hollowing / thread hijack |
-| string `Windows\System32\tracerpt.exe` | signed-LOLBin injection target |
-| `ADVAPI32` `Reg*` | registry persistence / config |
+### What this recovered module does
 
-## The C2, hidden twice
+The actual capabilities present in this PE are:
 
-ValleyRAT doesn't keep its C2 in clear text. The config is an **AES-128-CBC** blob in `.data` (magic `0xf14ec0ec`), decrypted via Windows CNG (`BCryptImportKey` → `BCryptDecrypt`) with a key hard-coded in `.rdata` — stored as two **byte-reversed** qwords, which cost me a pass until I noticed the halves were swapped:
+- **TCP and UDP C2 transport.** The binary contains `CTcpSocket` and `CUdpSocket` classes and calls `connect`, `send`, `recv`, and event-driven Winsock APIs. This build selects TCP through `t1:1`.
+- **Encrypted configuration and communications support.** The config decryptor uses AES-128-CBC, while the networking code imports CNG encryption, hashing, HMAC, and random-number primitives.
+- **DNS-over-HTTPS resolution.** Reachable WinHTTP code requests TXT records through Cloudflare, Google, Tencent (`doh.pub`), and AliDNS endpoints.
+- **Endpoint override from the registry.** It reads the value `Hello` under `HKCU\Software\Microsoft\Hello`, then tries the equivalent HKLM key. A value containing `p1:` is parsed as replacement C2 configuration. This is a read path, not proof of persistence; the PE does not import a registry-write API.
+- **C2-delivered module retrieval.** A network handler accepts a framed payload, copies the body after a 2,633-byte header, and XOR-decodes that body with `0xaa`.
+- **In-memory execution of the delivered module.** It creates `Windows\System32\tracerpt.exe` suspended, allocates RWX memory in the child, writes the decoded bytes, redirects the initial thread context, and resumes the thread.
+- **Child-process supervision.** It polls the injected `tracerpt.exe` and starts a replacement if the process exits.
+
+Operationally, this PE is a staging implant: its concrete remote-access capability is to receive attacker-supplied code and run it inside a trusted Windows process.
+
+This distinction matters. The recovered Polygon payload is a downloader/launcher for ValleyRAT's next module. It does **not**, by itself, prove that this exact build took screenshots, logged keys, or executed every command found in other ValleyRAT login modules. Recovering that final module would require contacting the live C2, which I deliberately did not do.
+
+## ValleyRAT configuration
+
+The online module does not keep its C2 in clear text. Its config is an **AES-128-CBC** blob in `.data` (magic `0xf14ec0ec`), decrypted through Windows CNG (`BCryptImportKey` → `BCryptDecrypt`) with a key hard-coded in `.rdata`. The key is stored as two byte-reversed qwords, which cost me a pass until I noticed the halves were swapped:
 
 ```
 AES-128 key : c37f14a8529de13b6af825d40eb74891
@@ -310,25 +333,50 @@ The plaintext is UTF-16LE **and stored character-reversed**. You can watch the t
 | Field | Value | Meaning |
 |---|---|---|
 | `p1`/`o1`/`t1` | `47.84.22.92` / `443` / `1` | Primary C2 host / port / type (`1` = TCP) |
-| `ur` | `https://shougong9.com/hm.txt` | HTTP update/fallback channel |
-| `fz` | `默认` ("default") | campaign/group name — Chinese, a classic ValleyRAT/Winos tell |
-| `ps` | `3f7ac1…02f6` | bot/campaign signature ID |
-| `bb` / `bz` | `1.0` / `ws` | build version / transport tag |
+| `ur` | `https://shougong9.com/hm.txt` | Fallback server-list URL |
+| `fz` | `默认` ("default") | Group label |
+| `ps` | `3f7ac1…02f6` | 32-byte transport/HMAC secret in related ValleyRAT builds |
+| `bb` / `bz` | `1.0` / `ws` | Build version / operator remark |
 
-The `t1:1` TCP flag and the marker-tagged config format line up exactly with public ValleyRAT documentation (e.g. [Zscaler's variant analysis](https://www.zscaler.com/blogs/security-research/technical-analysis-latest-variant-valleyrat)), which is a nice independent confirmation of the family.
+The `t1:1` flag, field schema, reversed UTF-16 storage, fallback URL, and exact `ps` value line up with public ValleyRAT reporting. ADAMnetworks traced that same `ps` value into the HMAC key schedule of related builds rather than treating it as a bot identifier.
 
-## Following the money and the metadata
+### Capability boundary
 
-With a C2 and a contract in hand, I did a round of **strictly passive** recon — registries, third-party datasets, and anonymous chain reads only.
+I found **no screenshot, keylogging, clipboard-capture, or event-log-clearing implementation in this 192,000-byte PE**. The expected API surfaces are absent: there is no GDI capture path, DirectInput import, clipboard API set, or `ClearEventLog` call. This module instead receives a later payload from C2 and launches it inside `tracerpt.exe`.
 
-- **C2 `47.84.22.92:443`** → AS45102, **Alibaba Cloud, Singapore** datacenter (hosting; no reverse DNS). China-nexus actors routinely use Alibaba's overseas regions.
-- **`shougong9.com`** → registrar **GMO/Onamae.com** (JP), created **2026-07-22**, nameservers `a2.share-dns.com` / `b2.share-dns.net` (Chinese DNS). The fallback domain was pre-staged ~5 months before the payload drop.
+[ADAMnetworks' October 2026 investigation](https://adamnet.works/blog/valleyrat-signed-profiler-and-19-byte-text-file/) recovered that campaign's later login module and found the broader RAT command set there. I did not retrieve the equivalent module for this sample because doing so would require a live C2 connection. Those later-stage capabilities therefore remain comparison context, not findings attributed to this PE.
+
+The direct lineage evidence is still strong: the same signed Microsoft profiler, the same sideloaded DLL name and exports, the same reversed config schema, the same `shougong9.com/hm.txt` fallback, and the exact same 32-byte `ps` secret.
+
+### Comparison with the October VSPerf campaign
+
+The two investigations land in the same ValleyRAT lineage but capture different delivery generations:
+
+| Aspect | This sample | ADAMnetworks, October 2026 |
+|---|---|---|
+| Lure | Purchase-order ISO delivered through WhatsApp | Tax-themed ISOs hosted in Alibaba Cloud buckets |
+| Signed host | VSPerf 17.0.36015.10 | The same VSPerf version |
+| First-stage wrapper | Polygon `eth_call` → Salsa20 → reflective loader | Embedded custom decoder → modified XTEA → XOR → LZ4 |
+| Retrieved module | 192,000-byte online/bootstrap module | 357,376-byte login module |
+| First injection | Section mapping and APC into Explorer, Runtime Broker, or Service Host | Section mapping and APC into Explorer |
+| Primary C2 | `47.84.22.92:443` | `8.210.231.207:9090` in the documented October build |
+| Shared lineage | Same fallback URL, config format, and 32-byte `ps` secret | Same fallback URL, config format, and 32-byte `ps` secret |
+| Persistence | Not observed in the recovered loader or online module | A later server-delivered installer created a Run key or scheduled task |
+
+The meaningful change is the outer delivery layer. The October campaign carried its RAT inside the DLL; this December sample moved the next module into Polygon contract storage while retaining the signed host and ValleyRAT configuration lineage.
+
+## Infrastructure observations
+
+With a C2 and a contract in hand, I used registration data, third-party datasets, and read-only chain queries. No C2 connection was made.
+
+- **C2 `47.84.22.92:443`** → AS45102, an **Alibaba Cloud Singapore** hosting range, with no reverse DNS observed.
+- **`shougong9.com`** → registrar **GMO/Onamae.com**, created **2026-07-22**, using `a2.share-dns.com` and `b2.share-dns.net`. The fallback domain predates this sample by about five months.
 - **The contract** `0x735e…827F` → a 2,069-byte unverified Solidity contract, 0 POL balance, created **2026-12-01** for about **$0.01** in gas. Polygonscan notes **157 contracts share its exact bytecode** — a reused kit.
-- **The deployer** `0x15c9a9dB55d772D992A98eC1D7ac89659c01763D` → funded on **2026-10-14 via the Relay Router V3 bridge** (bridge funding conveniently severs the exchange→wallet trail), **1,913 transactions**, last active the same day I analyzed it, and its most recent 25 transactions were **all contract creations**.
+- **The deployer** `0x15c9a9dB55d772D992A98eC1D7ac89659c01763D` → funded on **2026-10-14 through Relay Router V3**, which obscures a simple exchange-to-wallet provenance trail. It had **1,913 transactions**, remained active on the analysis date, and its latest 25 transactions were all contract creations.
 
 That last detail is what turned a single-sample writeup into a campaign one.
 
-## Mapping the factory
+## Contract-factory mapping
 
 An EOA's contract addresses are deterministic — `keccak256(rlp([deployer, nonce]))[12:]`. So I didn't need any paid "list transactions" API: I derived every address this wallet could have created and confirmed each with a read-only `eth_getCode`. (I implemented Keccak-256 from scratch — Python's `hashlib.sha3_256` is NIST SHA-3, not Ethereum's Keccak — and self-tested it against the known contract at nonce 1443 before trusting a single result.)
 
@@ -337,52 +385,55 @@ An EOA's contract addresses are deterministic — `keccak256(rlp([deployer, nonc
 | Kit (code size) | Count | Role |
 |---|---:|---|
 | 24,001 B | 1,392 | SSTORE2 data chunks (the raw payload bytes) |
-| **2,069 B** | **156** | **ValleyRAT getters — all byte-identical** (= Polygonscan's "157") |
-| 1,746 B | 114 | a *second* getter family (each unique → different campaign) |
+| **2,069 B** | **156** | **ValleyRAT-linked getters — all byte-identical** |
+| 1,746 B | 114 | A second, unclassified getter family |
 | 2,462 / 18,578 / 21,650 / 1,141 B … | 179 | other kits / blobs |
 
-So the wallet is a **multi-tenant payload factory**, and our ValleyRAT run is the block of **156 identical 2,069-byte getters**. I measured every one of them read-only:
+The wallet is best described as an **automated on-chain payload factory**. The known ValleyRAT contract sits in a run of **156 identical 2,069-byte getters**, which I measured with read-only calls:
 
 - **150 live, 6 retired** (zeroed slots).
 - Payload sizes cluster tightly: **193,745 B ×114** (identical to our build), 189,649 ×26, 186,577 ×9, 192,000 ×1.
 - The getters span deployer nonces ~354→1,900 — roughly **late-October through mid-December 2026, ~30 deploys a day, still active.**
 
-Then the limit of chain-only analysis showed itself, and it's a nice piece of tradecraft: decrypting each getter's payload with **our** build's Salsa20 key worked for **our contract only**. Every other build Salsa20-decrypts to noise. The getters are byte-identical and the payloads are the same size class — same kit — but **each build ships its own Salsa20 key inside its own dropped DLL**. We can prove the scale and the family, but we can't read the other ~149 builds' C2s without each victim's loader. From the chain alone, cross-victim pivoting is deliberately blocked.
+Chain-only analysis reaches a firm limit here. This loader's Salsa20 key decrypts only its own contract value; applying it to the other populated getters produces noise. Their identical getter bytecode and tightly clustered payload sizes link them to the same staging kit, but they do not prove that every sibling contains ValleyRAT. The result is consistent with per-build encryption keys, and classifying the siblings would require their corresponding loaders.
 
-The picture, then, is not "a dropper." It's an **industrial EtherHiding staging operation**: one bridge-funded Polygon wallet mass-producing per-victim, individually-keyed ValleyRAT payloads (≈150 live as I write this), behind a reusable getter/SSTORE2 kit, with at least one other malware family riding the same wallet. Taking down any single contract is meaningless — the operator redeploys for a cent.
+The defensible picture is an **industrial EtherHiding staging operation**: one bridge-funded Polygon wallet mass-producing encrypted payload containers behind a reusable getter/SSTORE2 kit. Contract-specific blocking still has value, but the low deployment cost and repeated kit make single-address takedowns easy to route around.
 
-## Is blockchain delivery new? No — but this flavor is uncommon
+## Prior reporting and this sample's contribution
 
-Short answer: **this is EtherHiding, a known and actively tracked technique — not a new one.** It was named and first documented by **Guardio Labs in October 2023** ([writeup](https://medium.com/@guardiosecurity/etherhiding-hiding-web2-malicious-code-in-web3-smart-contracts-65ea78efad16)), originally on BNB Smart Chain behind the ClearFake fake-update web campaigns. It maps cleanly to **MITRE ATT&CK T1102.001 (Dead Drop Resolver)** plus `T1105`. Google's GTIG later tied North Korean activity to it, and through 2025–2026 it migrated onto **Polygon** specifically (GuidePoint tracked a Polygon C2 campaign from Nov 2025; it also shows up in macOS ClickFix kits and the "Aeternum" botnet).
+EtherHiding is established tradecraft, not a new technique. Guardio Labs named it in 2023 while documenting smart-contract-hosted payload pointers in ClearFake campaigns ([write-up](https://medium.com/@guardiosecurity/etherhiding-hiding-web2-malicious-code-in-web3-smart-contracts-65ea78efad16)). Later research documented Polygon-based implementations, including [GuidePoint's November 2025 case](https://www.guidepointsecurity.com/blog/etherhiding-exposed-deep-dive/). The behavior maps well to MITRE ATT&CK `T1102.001` (Dead Drop Resolver) and `T1105` (Ingress Tool Transfer).
 
-What's genuinely uncommon here — and worth the writeup — is the *implementation*:
+More importantly, ValleyRAT on Polygon was already public before this post. A [13 November 2026 CloudWave brief](https://gocloudwave.com/wp-content/uploads/2026/11/CW_Weekly_Threat_Brief_Nov13th_Verified.pdf#page=5), summarizing Google Threat Intelligence campaign `CAMP.26.170`, describes ValleyRAT and WINDSTRIKE delivered through WhatsApp and Microsoft Teams as ISO files, with a signed sideloading chain and Polygon-based command infrastructure. That makes an earlier "no public reporting" claim untenable.
 
-1. **A native Windows PE, China-nexus, does the `eth_call` itself.** Nearly all public EtherHiding is browser/JavaScript web-inject. A compiled ValleyRAT loader resolving its stage off-chain is rare, and I could find **no public reporting** tying ValleyRAT to EtherHiding — searches for this domain, IP, and contract returned nothing.
-2. **The whole payload lives on-chain,** not just a C2 string — the blockchain is the payload CDN. It's so large, in fact, that it exceeds the **100 KB `eth_call` response cap** enforced by the very RPC endpoints the malware hard-codes: call those providers today and they return an error instead of the payload (I read it from an uncapped node).
-3. **It's bolted onto mature commodity tradecraft** — signed-binary sideloading, multi-XOR + API hashing, Salsa20, reflective loading, AES-config RAT. That blend of old-school sideload + Web3 dead-drop + per-build keying is the distinctive signature.
+What this analysis adds is narrower and reproducible:
 
-So: not a new TTP, but a notable new *variant* of a known one.
+1. It identifies the exact contract, selector, Salsa20 key and nonce, then recovers the complete 193,745-byte value.
+2. It explains the payload at byte level: shellcode at offset zero, a reflective PE at `0x6d1`, and a 192,000-byte ValleyRAT online module that later injects a C2-delivered module into `tracerpt.exe`.
+3. It documents a deployment failure: two hard-coded providers reject the 193,824-byte ABI response at a 100,000-byte limit, while the third returned HTTP 429 during testing.
+4. It maps the deployer's contract-production pattern while keeping the attribution boundary clear: sibling bytecode and payload sizes establish a shared staging kit, not the plaintext identity of every encrypted payload.
 
 ## Detection & IOCs
 
 **Behavioral / hunting**
 
-- A **Microsoft-signed image loading `VSPMsg.dll`** from a user-writable path (classic sideload). Enforce safe DLL search order / `PreferSystem32` where possible.
+- A **Microsoft-signed VSPerf image loading `VSPMsg.dll` outside a Visual Studio installation**, especially from a mounted image or download directory.
 - A process with **no WinHTTP in its import table** loading `winhttp.dll` and issuing a **JSON-RPC `eth_call` to a public blockchain RPC host**, especially with `User-Agent: Mozilla/5.0` (no version). The fixed `to` address + `0x2cae8ae4` selector are durable until the operator redeploys.
-- **In-memory PE maps** / `NtCreateThreadEx` into private RX memory with no module on disk.
+- Shared-section mapping followed by an APC into Explorer, Runtime Broker, or Service Host.
+- A suspended `tracerpt.exe` receiving RWX memory through `VirtualAllocEx`/`WriteProcessMemory`, followed by `SetThreadContext` and `ResumeThread`.
 - **On-chain:** alert on new contract creations from the factory EOA; flag endpoint telemetry showing `eth_call` to any known getter address.
 
 **Indicators**
 
 ```
+ISO   ad13701012cb8874c00a69ba568dc6fff63598aafa02c7923b6d0a1462a5bef6  Purchase Order (PO)1214.pdf.iso
 EXE   a150614db8802e3700db945c42f7e9c2fb03cfdcbea7854b0b072a2e35a11b77  (legit MS host — context IOC)
 DLL   7cd51f690f29d402277d2d8ae4517738b52cd5809d8e625c16e7713db4fff8f8  VSPMsg.dll (loader)
-RAT   d1badd93f0eef2a8b7b38f563795a10d3a3166186b3e6ff4d8feb206e0f62e7b  ValleyRAT core (carved, 192,000 B)
+PE    d1badd93f0eef2a8b7b38f563795a10d3a3166186b3e6ff4d8feb206e0f62e7b  ValleyRAT online module (192,000 B)
 
 C2 (this build)    47.84.22.92:443   (Alibaba Cloud SG)
 Fallback URL       https://shougong9.com/hm.txt
 Campaign tag       默认
-Bot ID (ps)        3f7ac1852d9e46b071f308ad5ce92467b81a934fd2607ec538a9158b4cd702f6
+Transport key (ps) 3f7ac1852d9e46b071f308ad5ce92467b81a934fd2607ec538a9158b4cd702f6
 
 Polygon contract   0x735e439b0C4FF005D42a856897Ca7a87a8d5827F   selector 0x2cae8ae4
 Deployer / factory 0x15c9a9dB55d772D992A98eC1D7ac89659c01763D   (watch for new deployments)
@@ -391,6 +442,6 @@ RPC endpoints      polygon-bor-rpc.publicnode.com, polygon.gateway.tenderly.co, 
 
 ## Methodology & ethics
 
-A note on how this was done, because "live malware" writeups should say it: **no binary was ever executed.** The entire chain — sideload, obfuscation, crypto keys, the on-chain payload, the reflective loader, and the ValleyRAT C2 config — was recovered by static reverse engineering and byte-level decoding, all of it reproducible offline. The one live action was a **single read-only `eth_call`** to public Polygon RPC nodes to confirm the on-chain value; `eth_call` is simulated on the node, sends no transaction, costs nothing, and leaves no trace the operator can see. I did **not** connect to the C2, resolve the fallback domain, or submit samples/URLs to any public sandbox or scanner — a scan would have *visited* the infrastructure and tipped the operator off. Recovered binaries stayed isolated throughout.
+A note on how this was done, because "live malware" write-ups should say it: **no binary was ever executed.** The sideload, obfuscation, crypto keys, reflective loader, and ValleyRAT configuration were recovered through static reverse engineering and offline byte-level decoding. Read-only Polygon JSON-RPC queries reproduced the contract call and enumerated related contract code. They created no transaction and changed no chain state, although RPC providers could log the requests. I did **not** connect to the C2, resolve the fallback domain, or submit samples or URLs to a public sandbox or scanner. Recovered binaries stayed isolated throughout.
 
 If you want to reproduce the chain safely: read the contract **read-only** on Polygonscan or any public RPC, pivot the domain via **passive DNS**, and look up hashes on VirusTotal/ThreatFox by indicator rather than uploading. Don't let the sample run against live infra, and don't send transactions to the contract.
